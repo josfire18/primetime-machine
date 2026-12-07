@@ -1,0 +1,78 @@
+# Auto-merge Dependabot patch/minor updates after every PR check passes.
+# Major library updates stay open for review because they may change runtime APIs.
+# This workflow never checks out or runs PR code with a write token.
+name: Dependabot auto-merge
+
+on: pull_request_target
+
+permissions: {}
+
+jobs:
+  decide:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      merge: ${{ steps.decide.outputs.merge }}
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+      - id: decide
+        env:
+          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+          ECOSYSTEM: ${{ steps.meta.outputs.package-ecosystem }}
+        run: |
+          if [ "$UPDATE_TYPE" != "version-update:semver-major" ] || [ "$ECOSYSTEM" = "github_actions" ]; then
+            echo "merge=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "merge=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Major dependency update left open for review."
+          fi
+
+  automerge:
+    needs: decide
+    if: needs.decide.outputs.merge == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Wait for project tests, then merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 1200))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            current_sha=$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid)
+            if [ "$current_sha" != "$PR_SHA" ]; then
+              echo "::error::The PR head changed while checks were running; waiting for the new run instead."
+              exit 1
+            fi
+            checks=$(gh api "repos/$GITHUB_REPOSITORY/commits/$PR_SHA/check-runs?per_page=100")
+            total=$(jq '[.check_runs[] | select(.name == "test")] | length' <<< "$checks")
+            pending=$(jq '[.check_runs[] | select(.name == "test" and .status != "completed")] | length' <<< "$checks")
+            failed=$(jq '[.check_runs[] | select(.name == "test" and .status == "completed" and .conclusion != "success")] | length' <<< "$checks")
+            if [ "$total" -gt 0 ] && [ "$pending" -eq 0 ]; then
+              if [ "$failed" -gt 0 ]; then
+                echo "::error::A project test check failed; leaving the Dependabot PR open."
+                exit 1
+              fi
+              break
+            fi
+            sleep 10
+          done
+          if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "::error::Timed out waiting for project test checks."
+            exit 1
+          fi
+          current_sha=$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid)
+          [ "$current_sha" = "$PR_SHA" ] || { echo "::error::The PR head changed before merge."; exit 1; }
+          gh pr merge "$PR_URL" --squash --delete-branch
