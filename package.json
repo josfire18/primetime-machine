@@ -29,10 +29,10 @@
   "overrides": {
     "decode-uri-component": "0.5.1",
     "@electron/universal": {
-      "minimatch": "11.0.9"
+      "minimatch": "11.0.10"
     },
     "app-builder-lib": {
-      "minimatch": "11.0.9"
+      "minimatch": "11.0.10"
     },
     "tar": "8.1.4"
   },
